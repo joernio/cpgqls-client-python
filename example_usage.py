@@ -1,8 +1,9 @@
 from cpgqls_client import CPGQLSClient, import_code_query, workspace_query
 
 server_endpoint = "localhost:8080"
-basic_auth_credentials = ("username", "password")
-client = CPGQLSClient(server_endpoint, auth_credentials=basic_auth_credentials)
+# reads the token from the JOERN_SERVER_AUTH_TOKEN environment variable,
+# alternatively pass auth_token="<token>" or auth_credentials=("username", "password")
+client = CPGQLSClient(server_endpoint)
 
 # execute a simple CPGQuery
 query = "val a = 1"
