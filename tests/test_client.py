@@ -142,3 +142,102 @@ def test_basic_auth():
     assert post_res.kwargs['auth'][1] is not None
     assert post_res.kwargs['auth'][0] is auth_username
     assert post_res.kwargs['auth'][1] is auth_password
+
+
+@pytest.fixture(autouse=True)
+def no_token_in_environment(monkeypatch):
+    monkeypatch.delenv(CPGQLSClient.AUTH_TOKEN_ENV_VAR, raising=False)
+
+
+def execute_with_recorded_requests(**client_kwargs):
+    conn = MockCPGQLTransportConnection("connected", "received")
+    transport = ReturnParamsMockCPGQLSTransport(conn)
+    client = CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(), transport=transport, **client_kwargs)
+    client.execute("val a = 1")
+    return transport.last_post_response().kwargs, transport.last_get_response().kwargs
+
+
+def execute_with_responses(post_response, get_response):
+    conn = MockCPGQLTransportConnection("connected", "received")
+    transport = MockCPGQLSTransport(conn, get_response, post_response)
+    client = CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(), transport=transport)
+    return client.execute("val a = 1")
+
+
+def test_auth_token_is_sent_as_bearer_header():
+    post_kwargs, get_kwargs = execute_with_recorded_requests(auth_token="secret-token")
+    for kwargs in (post_kwargs, get_kwargs):
+        assert kwargs['headers'] == {'Authorization': 'Bearer secret-token'}
+        assert kwargs['auth'] is None
+
+
+def test_auth_token_is_read_from_environment(monkeypatch):
+    monkeypatch.setenv(CPGQLSClient.AUTH_TOKEN_ENV_VAR, "token-from-env\n")
+    post_kwargs, get_kwargs = execute_with_recorded_requests()
+    assert post_kwargs['headers'] == {'Authorization': 'Bearer token-from-env'}
+    assert get_kwargs['headers'] == {'Authorization': 'Bearer token-from-env'}
+
+
+def test_explicit_credentials_take_precedence_over_environment(monkeypatch):
+    monkeypatch.setenv(CPGQLSClient.AUTH_TOKEN_ENV_VAR, "token-from-env")
+    post_kwargs, _ = execute_with_recorded_requests(auth_credentials=("joern", "secret"))
+    assert post_kwargs['auth'] == ("joern", "secret")
+    assert post_kwargs['headers'] == {}
+
+
+def test_no_credentials_sends_no_auth():
+    post_kwargs, _ = execute_with_recorded_requests()
+    assert post_kwargs['auth'] is None
+    assert post_kwargs['headers'] == {}
+
+
+def test_auth_token_and_credentials_are_exclusive():
+    with pytest.raises(ValueError):
+        CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(),
+                     auth_credentials=("joern", "secret"), auth_token="secret")
+
+
+def test_post_unauthorized_raises_authentication_error():
+    post_response = Mock(status_code=401, **{'json.return_value': {'success': False, 'err': 'authentication required'}})
+    with pytest.raises(Exception, match="Authentication failed.*authentication required"):
+        execute_with_responses(post_response, Mock(status_code=200))
+
+
+def test_get_unauthorized_raises_authentication_error():
+    post_response = Mock(status_code=200, **{'json.return_value': {'uuid': 'one'}})
+    get_response = Mock(status_code=401, **{'json.return_value': {}})
+    with pytest.raises(Exception, match="Authentication failed"):
+        execute_with_responses(post_response, get_response)
+
+
+def test_refused_request_reports_server_reason():
+    reason = "Host 'evil.example' is not allowed."
+    post_response = Mock(status_code=403, **{'json.return_value': {'success': False, 'err': reason}})
+    with pytest.raises(Exception, match=r"HTTP 403\): Host 'evil\.example' is not allowed\."):
+        execute_with_responses(post_response, Mock(status_code=200))
+
+
+def test_refused_request_without_json_body():
+    post_response = Mock(status_code=502, **{'json.side_effect': ValueError("no json")})
+    with pytest.raises(Exception, match=r"HTTP 502\)$"):
+        execute_with_responses(post_response, Mock(status_code=200))
+
+
+@pytest.mark.parametrize("endpoint, expected", [
+    ("localhost:8080", ("ws://localhost:8080/connect", "http://localhost:8080/query", "http://localhost:8080/result/one")),
+    ("http://localhost:8080/", ("ws://localhost:8080/connect", "http://localhost:8080/query", "http://localhost:8080/result/one")),
+    ("https://joern.example.com", ("wss://joern.example.com/connect", "https://joern.example.com/query", "https://joern.example.com/result/one")),
+])
+def test_endpoints(endpoint, expected):
+    client = CPGQLSClient(endpoint, event_loop=asyncio.new_event_loop())
+    assert (client.connect_endpoint(), client.post_query_endpoint(), client.get_result_endpoint("one")) == expected
+
+
+def test_event_loop_is_created_without_current_loop(monkeypatch):
+    def no_current_loop():
+        raise RuntimeError("There is no current event loop")
+    monkeypatch.setattr(asyncio, "get_event_loop", no_current_loop)
+    conn = MockCPGQLTransportConnection("connected", "received")
+    transport = ReturnParamsMockCPGQLSTransport(conn)
+    client = CPGQLSClient("localhost:8080", transport=transport)
+    assert client.execute("val a = 1") == {'success': True}

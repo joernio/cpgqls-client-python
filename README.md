@@ -20,15 +20,19 @@ Code Property Graph server. An easy way to set one up is by using the open
 source code analyzer [joern](https://joern.io):
 
 ```bash
+$ export JOERN_SERVER_AUTH_TOKEN=$(openssl rand -hex 32)
 $ ./joern --server
 ```
+
+The server requires authentication. If you start it without credentials, it
+generates a token and prints it at startup.
 
 ```python
 from cpgqls_client import CPGQLSClient, import_code_query, workspace_query
 
 server_endpoint = "localhost:8080"
-basic_auth_credentials = ("username", "password")
-client = CPGQLSClient(server_endpoint, auth_credentials=basic_auth_credentials)
+# reads the token from the JOERN_SERVER_AUTH_TOKEN environment variable
+client = CPGQLSClient(server_endpoint)
 
 # execute a simple CPGQuery
 query = "val a = 1"
@@ -50,6 +54,26 @@ result = client.execute(query)
 print(result['stdout'])
 
 ```
+
+### Authentication
+
+`CPGQLSClient` authenticates with the first of:
+
+1. `auth_token="<token>"`: sent as `Authorization: Bearer <token>`.
+2. `auth_credentials=("username", "password")`: sent as basic authentication.
+   The Joern server also accepts its token as password, with any username.
+3. The `JOERN_SERVER_AUTH_TOKEN` environment variable, if neither of the above is given.
+
+```python
+client = CPGQLSClient("localhost:8080", auth_token="<token>")
+client = CPGQLSClient("localhost:8080", auth_credentials=("joern", "<token>"))
+```
+
+For a server on another machine, put a TLS reverse proxy in front of it and use an
+`https://` endpoint, e.g. `CPGQLSClient("https://joern.example.com", auth_token="<token>")`.
+The client then uses `https` and `wss` instead of `http` and `ws`, so the token isn't sent in the clear.
+
+See the [Joern server documentation](https://docs.joern.io/server/) for the server side.
 
 ### Running the test suite
 
