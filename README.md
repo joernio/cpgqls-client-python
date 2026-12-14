@@ -72,6 +72,7 @@ client = CPGQLSClient("localhost:8080", auth_credentials=("joern", "<token>"))
 For a server on another machine, put a TLS reverse proxy in front of it and use an
 `https://` endpoint, e.g. `CPGQLSClient("https://joern.example.com", auth_token="<token>")`.
 The client then uses `https` and `wss` instead of `http` and `ws`, so the token isn't sent in the clear.
+The client warns if it would send credentials over plain `http://` to a host other than the local machine.
 
 See the [Joern server documentation](https://docs.joern.io/server/) for the server side.
 

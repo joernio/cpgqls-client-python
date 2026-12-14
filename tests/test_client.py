@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import warnings
 from unittest.mock import Mock
 
 import pytest
@@ -182,13 +184,13 @@ def test_explicit_credentials_take_precedence_over_environment(monkeypatch):
     monkeypatch.setenv(CPGQLSClient.AUTH_TOKEN_ENV_VAR, "token-from-env")
     post_kwargs, _ = execute_with_recorded_requests(auth_credentials=("joern", "secret"))
     assert post_kwargs['auth'] == ("joern", "secret")
-    assert post_kwargs['headers'] == {}
+    assert 'headers' not in post_kwargs
 
 
 def test_no_credentials_sends_no_auth():
     post_kwargs, _ = execute_with_recorded_requests()
     assert post_kwargs['auth'] is None
-    assert post_kwargs['headers'] == {}
+    assert 'headers' not in post_kwargs
 
 
 def test_auth_token_and_credentials_are_exclusive():
@@ -233,11 +235,103 @@ def test_endpoints(endpoint, expected):
     assert (client.connect_endpoint(), client.post_query_endpoint(), client.get_result_endpoint("one")) == expected
 
 
-def test_event_loop_is_created_without_current_loop(monkeypatch):
-    def no_current_loop():
-        raise RuntimeError("There is no current event loop")
-    monkeypatch.setattr(asyncio, "get_event_loop", no_current_loop)
+def test_execute_without_event_loop_leaves_no_loop_open(monkeypatch):
+    created = []
+    new_event_loop = asyncio.events.new_event_loop
+
+    def recording_new_event_loop():
+        loop = new_event_loop()
+        created.append(loop)
+        return loop
+
+    monkeypatch.setattr(asyncio.events, "new_event_loop", recording_new_event_loop)
     conn = MockCPGQLTransportConnection("connected", "received")
-    transport = ReturnParamsMockCPGQLSTransport(conn)
-    client = CPGQLSClient("localhost:8080", transport=transport)
+    client = CPGQLSClient("localhost:8080", transport=ReturnParamsMockCPGQLSTransport(conn))
     assert client.execute("val a = 1") == {'success': True}
+    gc.collect()
+    assert created and all(loop.is_closed() for loop in created)
+
+
+def test_creating_a_client_does_not_create_an_event_loop(monkeypatch):
+    def fail():
+        raise AssertionError("unexpected event loop")
+
+    monkeypatch.setattr(asyncio.events, "new_event_loop", fail)
+    CPGQLSClient("localhost:8080")
+
+
+class OldSignatureTransport:
+    """A custom transport written before `headers` existed."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def connect(self, *args, **kwargs):
+        return self._conn
+
+    def post(self, uri, json, auth):
+        return Mock(status_code=200, **{'json.return_value': {'uuid': 'one'}})
+
+    def get(self, uri, auth):
+        return Mock(status_code=200, **{'json.return_value': {'success': True}})
+
+
+def test_custom_transport_with_old_signature_works_without_token():
+    conn = MockCPGQLTransportConnection("connected", "received")
+    client = CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(),
+                          transport=OldSignatureTransport(conn), auth_credentials=("joern", "secret"))
+    assert client.execute("val a = 1") == {'success': True}
+
+
+def test_rejected_credentials_are_reported_as_rejected():
+    post_response = Mock(status_code=401, **{'json.return_value': {'success': False, 'err': 'Unauthorized'}})
+    conn = MockCPGQLTransportConnection("connected", "received")
+    transport = MockCPGQLSTransport(conn, Mock(status_code=200), post_response)
+    client = CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(), transport=transport,
+                          auth_token="wrong")
+    with pytest.raises(Exception, match="rejected the credentials: Unauthorized") as error:
+        client.execute("val a = 1")
+    assert "no credentials given" not in str(error.value)
+
+
+def test_missing_credentials_are_reported_as_missing():
+    post_response = Mock(status_code=401, **{'json.return_value': {'success': False, 'err': 'Unauthorized'}})
+    with pytest.raises(Exception, match="no credentials given.*JOERN_SERVER_AUTH_TOKEN"):
+        execute_with_responses(post_response, Mock(status_code=200))
+
+
+@pytest.mark.parametrize("token", ["abc\ndef", "abc\x00def", "abc\tdef", "abc\rdef"])
+def test_auth_token_with_control_characters_is_refused(token):
+    with pytest.raises(ValueError, match="control characters"):
+        CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop(), auth_token=token)
+
+
+def test_environment_token_with_control_characters_is_refused(monkeypatch):
+    monkeypatch.setenv(CPGQLSClient.AUTH_TOKEN_ENV_VAR, "abc\ndef")
+    with pytest.raises(ValueError, match="control characters"):
+        CPGQLSClient("localhost:8080", event_loop=asyncio.new_event_loop())
+
+
+@pytest.mark.parametrize("endpoint", [
+    "joern.example.com:8080",
+    "http://10.0.0.5:8080",
+    "http://joern.example.com",
+])
+def test_credentials_over_plain_http_to_remote_host_warn(endpoint):
+    with pytest.warns(UserWarning, match="plain http://"):
+        CPGQLSClient(endpoint, event_loop=asyncio.new_event_loop(), auth_token="secret")
+    with pytest.warns(UserWarning, match="plain http://"):
+        CPGQLSClient(endpoint, event_loop=asyncio.new_event_loop(), auth_credentials=("joern", "secret"))
+
+
+@pytest.mark.parametrize("endpoint, credentials", [
+    ("localhost:8080", {"auth_token": "secret"}),
+    ("127.0.0.1:8080", {"auth_token": "secret"}),
+    ("http://[::1]:8080", {"auth_token": "secret"}),
+    ("https://joern.example.com", {"auth_token": "secret"}),
+    ("joern.example.com:8080", {}),
+])
+def test_no_warning_for_local_hosts_https_or_without_credentials(endpoint, credentials):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        CPGQLSClient(endpoint, event_loop=asyncio.new_event_loop(), **credentials)

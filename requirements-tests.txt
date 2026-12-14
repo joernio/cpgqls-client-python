@@ -1,9 +1,5 @@
-attrs==19.3.0
-more-itertools==8.4.0
-packaging==20.4
-pluggy==0.13.1
-py==1.10.0
-pyparsing==2.4.7
-pytest==5.4.3
-six==1.15.0
-wcwidth==0.2.5
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.0
+pytest==9.2.0
